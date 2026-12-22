@@ -71,6 +71,15 @@ SYNONYMS: dict[str, tuple[str, ...]] = {
     "apk": ("rea", "android", "dex"),
     "decompile": ("rea", "native", "function"),
     "disassemble": ("rea", "native", "instruction"),
+    "github": ("web_fetch_exa", "web_search_exa", "exa", "url"),
+    "repo": ("web_fetch_exa", "web_search_exa", "exa", "github"),
+    "repository": ("web_fetch_exa", "web_search_exa", "exa", "github"),
+    "readme": ("web_fetch_exa", "exa", "url", "github"),
+    "docs": ("web_fetch_exa", "web_search_exa", "exa", "search"),
+    "documentation": ("web_fetch_exa", "web_search_exa", "exa", "search"),
+    "video": ("video-studio", "render", "story", "preview"),
+    "animation": ("video-studio", "render", "blender", "story"),
+    "blender": ("video-studio", "render", "3d"),
 }
 
 
@@ -100,7 +109,7 @@ def compact_schema(schema: Any) -> dict[str, Any]:
             if isinstance(v, dict):
                 nv = {pk: pv for pk, pv in v.items() if pk != "$schema"}
                 if isinstance(nv.get("description"), str):
-                    nv["description"] = trim_text(nv["description"], 120)
+                    nv["description"] = trim_text(nv["description"], 320)
                 new_props[k] = nv
             else:
                 new_props[k] = v
@@ -486,14 +495,14 @@ def probe_server(name: str, cfg: dict[str, Any], roots: list[dict[str, str]] | N
         compact_tools = [
             {
                 "name": t["name"],
-                "description": trim_text(str(t.get("description") or ""), 220),
+                "description": trim_text(str(t.get("description") or ""), 500),
                 "inputSchema": compact_schema(t.get("inputSchema")),
             }
             for t in tools
         ]
         return {
             "description": cfg["description"],
-            "instructions": trim_text(instructions, 320),
+            "instructions": trim_text(instructions, 600),
             "tools": compact_tools,
         }
     finally:
@@ -578,7 +587,7 @@ def _catalog_summary(servers: dict[str, Any], server_filter: str | None) -> dict
                 {
                     "name": t["name"],
                     "signature": format_ts_signature(t["name"], t.get("inputSchema")),
-                    "description": trim_text(t.get("description", ""), 90),
+                    "description": trim_text(t.get("description", ""), 180),
                 }
                 for t in srv.get("tools", [])
             ],
@@ -606,26 +615,39 @@ def _catalog_summary(servers: dict[str, Any], server_filter: str | None) -> dict
 
 
 def _select_diverse(scored: list[tuple[float, dict[str, Any]]], limit: int) -> list[tuple[float, dict[str, Any]]]:
-    """Pick top matches using server round-robin so one 200-tool server cannot hide others."""
+    """Pick top matches with score-guarded diversity so weak servers cannot bury strong matches."""
+    if not scored:
+        return []
+    top_score = scored[0][0]
     by_server: dict[str, list[tuple[float, dict[str, Any]]]] = {}
     for item in scored:
         by_server.setdefault(item[1]["server"], []).append(item)
     server_order = sorted(by_server.keys(), key=lambda s: -by_server[s][0][0])
 
+    # First keep servers whose best match is competitive (>= 50% of top score) in round-robin.
     picked: list[tuple[float, dict[str, Any]]] = []
+    picked_ids: set[str] = set()
     idx = 0
     while len(picked) < limit:
         progressed = False
         for srv in server_order:
             bucket = by_server[srv]
-            if idx < len(bucket):
-                picked.append(bucket[idx])
+            if idx < len(bucket) and bucket[idx][0] >= top_score * 0.5:
+                item = bucket[idx]
+                picked.append(item)
+                picked_ids.add(item[1]["full_id"])
                 progressed = True
                 if len(picked) >= limit:
                     break
         if not progressed:
             break
         idx += 1
+    if len(picked) < limit:
+        for item in scored:
+            if item[1]["full_id"] not in picked_ids:
+                picked.append(item)
+                if len(picked) >= limit:
+                    break
     return picked
 
 
@@ -633,7 +655,7 @@ def search_index(
     index_data: dict[str, Any],
     query: str,
     server_filter: str | None = None,
-    limit: int = 3,
+    limit: int = 5,
 ) -> dict[str, Any]:
     """Search indexed MCP tools with IDF weighting, synonyms, and per-server diversity."""
     servers = index_data.get("servers", {})
@@ -748,7 +770,7 @@ def search_index(
         entry_len = len(json.dumps(entry, separators=(",", ":"), ensure_ascii=False))
         note = trim_text(d["instructions"], 180) if d["instructions"] else ""
         extra_note = len(note) + 16 if (note and d["server"] not in server_notes) else 0
-        if idx > 0 and used_bytes + entry_len + extra_note > 3000:
+        if idx > 0 and used_bytes + entry_len + extra_note > 8000:
             remaining_scored.insert(0, (_score, d))
             continue
         matches.append(entry)
@@ -757,7 +779,10 @@ def search_index(
             server_notes[d["server"]] = note
             used_bytes += extra_note
 
-    more = [f"{item[1]['server']}:{item[1]['tool']}" for item in remaining_scored[:15]]
+    more = [
+        f"{item[1]['server']}:{format_ts_signature(item[1]['tool'], item[1]['inputSchema'])}"
+        for item in remaining_scored[:15]
+    ]
     out: dict[str, Any] = {"matches": matches, "total_matches": len(scored)}
     if server_notes:
         out["server_instructions"] = server_notes
@@ -868,13 +893,13 @@ class LazyGateway:
             tools = srv_cache.get("tools", [])
             desc = cfg["description"] or srv_cache.get("description") or "MCP server"
             if tools:
-                samples = ", ".join(t["name"] for t in tools[:3])
+                samples = ", ".join(t["name"] for t in tools[:6])
                 lines.append(f"- {name} ({len(tools)} tools): {desc} [e.g. {samples}]")
             else:
                 lines.append(f"- {name}: {desc}")
-        lines.append("Workflow: call mcp_find(query='...') first to get typed tool signatures and inputSchemas, then call mcp_call(server='...', tool='...', arguments={...}).")
+        lines.append("Workflow: call mcp_find(query='...') first to get typed tool signatures and inputSchemas, then call mcp_call(server='<name>', tool='<toolName>', arguments={...}) or mcp_call(tool='<serverName>:<toolName>', arguments={...}).")
         text = "\n".join(lines)
-        return text if len(text) <= 2200 else trim_text(text, 2200)
+        return text if len(text) <= 3600 else trim_text(text, 3600)
 
     def _update_workspace_roots(self, init_params: dict[str, Any]) -> None:
         roots: list[dict[str, str]] = []
@@ -917,7 +942,7 @@ class LazyGateway:
                         },
                         "limit": {
                             "type": "integer",
-                            "description": "Max schemas to return (default 3, max 15)",
+                            "description": "Max schemas to return (default 5, max 15)",
                         },
                     },
                     "required": ["query"],
@@ -1033,7 +1058,7 @@ class LazyGateway:
                 idx,
                 query=str(args.get("query") or "*"),
                 server_filter=args.get("server") or None,
-                limit=int(args.get("limit") or 3),
+                limit=int(args.get("limit") or 5),
             )
             return {"content": [{"type": "text", "text": json.dumps(res, separators=(",", ":"), ensure_ascii=False)}]}
 
@@ -1061,7 +1086,7 @@ class LazyGateway:
             if tool_args is None:
                 tool_args = {}
             if not server or not tool or not isinstance(tool_args, dict):
-                return {"content": [{"type": "text", "text": "Usage: mcp_call(server, tool, arguments={...})"}], "isError": True}
+                return {"content": [{"type": "text", "text": "Usage: mcp_call(server='<name>', tool='<toolName>', arguments={...}) or mcp_call(tool='<serverName>:<toolName>', arguments={...})"}], "isError": True}
             if server not in self.servers:
                 hint = ""
                 if server == "server" and tool in self.servers:
