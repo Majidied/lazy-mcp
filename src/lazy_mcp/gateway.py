@@ -90,7 +90,9 @@ def compact_schema(schema: Any) -> dict[str, Any]:
     """Strip verbose JSON Schema boilerplate and trim property descriptions."""
     if not isinstance(schema, dict):
         return {"type": "object", "properties": {}}
-    cleaned = {k: v for k, v in schema.items() if k not in ("$schema", "additionalProperties")}
+    cleaned = {k: v for k, v in schema.items() if k != "$schema"}
+    if cleaned.get("additionalProperties") is False:
+        cleaned.pop("additionalProperties", None)
     props = cleaned.get("properties")
     if isinstance(props, dict):
         new_props = {}
@@ -104,6 +106,117 @@ def compact_schema(schema: Any) -> dict[str, Any]:
                 new_props[k] = v
         cleaned["properties"] = new_props
     return cleaned or {"type": "object", "properties": {}}
+
+
+def _schema_type_str(node: Any) -> str:
+    """Format a JSON Schema property node as a compact TypeScript type."""
+    if not isinstance(node, dict):
+        return "any"
+    if isinstance(node.get("enum"), list) and node["enum"]:
+        vals = [json.dumps(v, ensure_ascii=False) for v in node["enum"][:5]]
+        if len(node["enum"]) > 5:
+            vals.append("...")
+        return " | ".join(vals)
+    for comb in ("anyOf", "oneOf"):
+        variants = node.get(comb)
+        if isinstance(variants, list) and variants:
+            parts: list[str] = []
+            for sub in variants:
+                t = _schema_type_str(sub)
+                if t not in parts:
+                    parts.append(t)
+            return " | ".join(parts) if parts else "any"
+    t = node.get("type")
+    if isinstance(t, list) and t:
+        return " | ".join(str(x) for x in t)
+    if t == "array":
+        items = node.get("items")
+        elem = _schema_type_str(items) if isinstance(items, dict) else "any"
+        if " | " in elem:
+            return f"Array<{elem}>"
+        return f"{elem}[]"
+    if isinstance(t, str) and t:
+        return t
+    if isinstance(node.get("properties"), dict):
+        return "object"
+    return "any"
+
+
+def format_ts_signature(tool_name: str, schema: Any) -> str:
+    """Render compact TypeScript-style signature: tool(req: type, opt?: type)."""
+    if not isinstance(schema, dict):
+        return f"{tool_name}()"
+    props = schema.get("properties")
+    if not isinstance(props, dict) or not props:
+        return f"{tool_name}()"
+    req_list = schema.get("required") if isinstance(schema.get("required"), list) else []
+    req_set = {str(r) for r in req_list}
+    ordered_keys = [k for k in req_list if k in props] + [k for k in props if k not in req_set]
+    params: list[str] = []
+    for key in ordered_keys:
+        mark = "" if key in req_set else "?"
+        params.append(f"{key}{mark}: {_schema_type_str(props.get(key))}")
+    return f"{tool_name}({', '.join(params)})"
+
+
+def _matches_schema_node(val: Any, node: Any) -> bool:
+    """Lightweight type/enum check for pre-flight MCP argument validation."""
+    if not isinstance(node, dict):
+        return True
+    if "enum" in node and isinstance(node["enum"], list):
+        return val in node["enum"]
+    for comb in ("anyOf", "oneOf"):
+        variants = node.get(comb)
+        if isinstance(variants, list) and variants:
+            return any(_matches_schema_node(val, sub) for sub in variants)
+    expected = node.get("type")
+    if expected is None:
+        return True
+    types = expected if isinstance(expected, list) else [expected]
+    for typ in types:
+        if typ == "null" and val is None:
+            return True
+        if typ == "string" and isinstance(val, str):
+            return True
+        if typ == "boolean" and isinstance(val, bool):
+            return True
+        if typ == "integer" and isinstance(val, int) and not isinstance(val, bool):
+            return True
+        if typ == "number" and isinstance(val, (int, float)) and not isinstance(val, bool):
+            return True
+        if typ == "object" and isinstance(val, dict):
+            return True
+        if typ == "array" and isinstance(val, list):
+            items = node.get("items")
+            if isinstance(items, dict):
+                return all(_matches_schema_node(elem, items) for elem in val)
+            return True
+    return False
+
+
+def validate_tool_arguments(schema: Any, args: dict[str, Any]) -> list[str]:
+    """Return human-readable validation errors for args against inputSchema."""
+    if not isinstance(schema, dict):
+        return []
+    errors: list[str] = []
+    props = schema.get("properties")
+    req_raw = schema.get("required")
+    req_list = [str(r) for r in req_raw] if isinstance(req_raw, list) else []
+
+    missing = [r for r in req_list if r not in args]
+    if missing:
+        errors.append(f"missing required parameter(s): {missing}")
+
+    if isinstance(props, dict) and props:
+        allow_extra = schema.get("additionalProperties") is True or isinstance(schema.get("additionalProperties"), dict)
+        if not allow_extra:
+            unknown = [k for k in args if k not in props]
+            if unknown:
+                errors.append(f"unknown parameter(s): {unknown}; valid keys: {list(props.keys())}")
+        for k, v in args.items():
+            if k in props and not _matches_schema_node(v, props[k]):
+                errors.append(f"invalid type for '{k}': expected {_schema_type_str(props[k])}, got {type(v).__name__}")
+    return errors
 
 
 def is_server_disabled(cfg: dict[str, Any]) -> bool:
@@ -461,7 +574,14 @@ def _catalog_summary(servers: dict[str, Any], server_filter: str | None) -> dict
         entry: dict[str, Any] = {
             "description": srv.get("description", ""),
             "tool_count": len(srv.get("tools", [])),
-            "tools": [{"name": t["name"], "description": trim_text(t.get("description", ""), 90)} for t in srv.get("tools", [])],
+            "tools": [
+                {
+                    "name": t["name"],
+                    "signature": format_ts_signature(t["name"], t.get("inputSchema")),
+                    "description": trim_text(t.get("description", ""), 90),
+                }
+                for t in srv.get("tools", [])
+            ],
         }
         if srv.get("error"):
             entry["error"] = srv["error"]
@@ -531,6 +651,7 @@ def search_index(
             {
                 "server": srv_name,
                 "tool": srv["tools"][0]["name"],
+                "signature": format_ts_signature(srv["tools"][0]["name"], srv["tools"][0].get("inputSchema")),
                 "description": srv["tools"][0].get("description", ""),
                 "inputSchema": srv["tools"][0].get("inputSchema") or {},
             }
@@ -620,6 +741,7 @@ def search_index(
         entry = {
             "server": d["server"],
             "tool": d["tool"],
+            "signature": format_ts_signature(d["tool"], d["inputSchema"]),
             "description": d["description"],
             "inputSchema": d["inputSchema"],
         }
@@ -750,7 +872,7 @@ class LazyGateway:
                 lines.append(f"- {name} ({len(tools)} tools): {desc} [e.g. {samples}]")
             else:
                 lines.append(f"- {name}: {desc}")
-        lines.append("Workflow: call mcp_find(query='...') first to get tool names and inputSchemas, then call mcp_call(server='...', tool='...', arguments={...}).")
+        lines.append("Workflow: call mcp_find(query='...') first to get typed tool signatures and inputSchemas, then call mcp_call(server='...', tool='...', arguments={...}).")
         text = "\n".join(lines)
         return text if len(text) <= 2200 else trim_text(text, 2200)
 
@@ -779,7 +901,7 @@ class LazyGateway:
             {
                 "name": "mcp_find",
                 "description": (
-                    f"Search deferred MCP tools and get their inputSchema before calling mcp_call. "
+                    f"Search deferred MCP tools and get typed TypeScript signatures + inputSchema before calling mcp_call. "
                     f"Use query='*' for a compact catalog. Available servers: {hint}."
                 ),
                 "inputSchema": {
@@ -809,11 +931,11 @@ class LazyGateway:
                     "properties": {
                         "server": {
                             "type": "string",
-                            "description": f"Server name ({server_names}); optional if tool is 'server:tool'",
+                            "description": f"Real server name ({server_names}); do not use literal 'server'. Optional if tool uses '<serverName>:<toolName>'",
                         },
                         "tool": {
                             "type": "string",
-                            "description": "Exact tool name or 'server:tool' from mcp_find",
+                            "description": "Exact tool name from mcp_find (e.g. 'web_fetch_exa') or '<serverName>:<toolName>' (e.g. 'exa:web_fetch_exa')",
                         },
                         "arguments": {
                             "type": "object",
@@ -888,11 +1010,12 @@ class LazyGateway:
     def _error_with_hint(self, server: str, tool: str, msg_text: str) -> dict[str, Any]:
         schema = self._lookup_tool_schema(server, tool)
         if schema is not None:
+            sig = format_ts_signature(tool, schema)
             hint = json.dumps(schema, ensure_ascii=False)
-            return {"content": [{"type": "text", "text": f"{msg_text}\nExpected inputSchema: {hint}"}], "isError": True}
+            return {"content": [{"type": "text", "text": f"{msg_text}\nSignature: {sig}\nExpected inputSchema: {hint}"}], "isError": True}
         matches = search_index(self.index_data, tool, server_filter=server, limit=3).get("matches", [])
         if matches:
-            names = ", ".join(m["tool"] for m in matches)
+            names = ", ".join(m.get("signature") or m["tool"] for m in matches)
             return {"content": [{"type": "text", "text": f"{msg_text}\nClosest tools on '{server}': {names}"}], "isError": True}
         return {"content": [{"type": "text", "text": msg_text}], "isError": True}
 
@@ -916,6 +1039,8 @@ class LazyGateway:
 
         if name == "mcp_call":
             self.servers = load_servers(self.config_path)
+            if not self.index_data.get("servers"):
+                self._ensure_index()
             raw_server = str(args.get("server") or "").strip()
             raw_tool = str(args.get("tool") or "").strip()
             server, tool, resolve_err = self._resolve_server_and_tool(raw_server, raw_tool)
@@ -938,18 +1063,38 @@ class LazyGateway:
             if not server or not tool or not isinstance(tool_args, dict):
                 return {"content": [{"type": "text", "text": "Usage: mcp_call(server, tool, arguments={...})"}], "isError": True}
             if server not in self.servers:
-                return {"content": [{"type": "text", "text": f"Unknown or disabled server: {server}. Available: {list(self.servers)}"}], "isError": True}
+                hint = ""
+                if server == "server" and tool in self.servers:
+                    hint = f" Do not use literal 'server:' prefix. Call mcp_find(server='{tool}', query='*') first, then pass tool='{tool}:<toolName>'."
+                elif server == "server":
+                    hint = " Do not use literal 'server:' prefix. Pass a real server name from the Available list."
+                return {"content": [{"type": "text", "text": f"Unknown or disabled server: {server}. Available: {list(self.servers)}.{hint}"}], "isError": True}
+
+            cached_srv = self.index_data.get("servers", {}).get(server, {})
+            cached_tools = cached_srv.get("tools") or []
+            schema = self._lookup_tool_schema(server, tool)
+            if cached_tools and schema is None:
+                return self._error_with_hint(server, tool, f"Unknown tool '{server}:{tool}'")
+            if schema is not None:
+                val_errors = validate_tool_arguments(schema, tool_args)
+                if val_errors:
+                    return self._error_with_hint(
+                        server,
+                        tool,
+                        f"Invalid arguments for {server}:{tool}: {'; '.join(val_errors)}",
+                    )
+
             try:
                 res = self._get_client(server).call_tool(tool, tool_args)
             except Exception as exc:
                 return self._error_with_hint(server, tool, f"mcp_call error ({server}:{tool}): {exc}")
 
             if isinstance(res, dict) and res.get("isError") is True:
-                schema = self._lookup_tool_schema(server, tool)
                 if schema and res.get("content"):
+                    sig = format_ts_signature(tool, schema)
                     res = dict(res)
                     res["content"] = list(res["content"]) + [
-                        {"type": "text", "text": f"Expected inputSchema for {server}:{tool}: {json.dumps(schema, ensure_ascii=False)}"}
+                        {"type": "text", "text": f"Signature: {sig}\nExpected inputSchema for {server}:{tool}: {json.dumps(schema, ensure_ascii=False)}"}
                     ]
             return res
 

@@ -13,7 +13,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from lazy_mcp.cli import main  # noqa: E402
-from lazy_mcp.gateway import LazyGateway, build_index, search_index  # noqa: E402
+from lazy_mcp.gateway import LazyGateway, build_index, format_ts_signature, search_index, validate_tool_arguments  # noqa: E402
 from lazy_mcp.installers import doctor_report, install_agent, uninstall_agent  # noqa: E402
 from lazy_mcp.manager import add_server, import_servers, remove_server, set_server_enabled  # noqa: E402
 
@@ -101,8 +101,48 @@ class LazyMcpTests(unittest.TestCase):
                 # server:tool shorthand
                 res2 = gw._call_local_tool("mcp_call", {"tool": "alpha:echo_msg", "text": "flat"})
                 self.assertEqual(res2["content"][0]["text"], "OK:flat")
+
+                # Typed signature returned by mcp_find
+                found = json.loads(gw._call_local_tool("mcp_find", {"query": "echo_msg"})["content"][0]["text"])
+                self.assertEqual(found["matches"][0]["signature"], "echo_msg(text: string)")
+
+                # Pre-flight validation rejects missing required arg, wrong type, unknown key, unknown tool
+                bad_req = gw._call_local_tool("mcp_call", {"tool": "alpha:echo_msg", "arguments": {}})
+                self.assertTrue(bad_req.get("isError"))
+                self.assertIn("missing required parameter", bad_req["content"][0]["text"])
+                self.assertIn("Signature: echo_msg(text: string)", bad_req["content"][0]["text"])
+
+                bad_type = gw._call_local_tool("mcp_call", {"tool": "alpha:echo_msg", "arguments": {"text": 123}})
+                self.assertTrue(bad_type.get("isError"))
+                self.assertIn("invalid type for 'text'", bad_type["content"][0]["text"])
+
+                bad_key = gw._call_local_tool("mcp_call", {"tool": "alpha:echo_msg", "arguments": {"text": "hi", "extra": 1}})
+                self.assertTrue(bad_key.get("isError"))
+                self.assertIn("unknown parameter(s): ['extra']", bad_key["content"][0]["text"])
+
+                bad_tool = gw._call_local_tool("mcp_call", {"server": "alpha", "tool": "nonexistent", "arguments": {}})
+                self.assertTrue(bad_tool.get("isError"))
+                self.assertIn("Unknown tool 'alpha:nonexistent'", bad_tool["content"][0]["text"])
             finally:
                 gw.shutdown()
+
+    def test_signature_and_validation_helpers(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {
+                "urls": {"type": "array", "items": {"type": "string"}},
+                "mode": {"enum": ["fast", "deep"]},
+                "limit": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+            },
+            "required": ["urls"],
+        }
+        self.assertEqual(
+            format_ts_signature("web_fetch_exa", schema),
+            'web_fetch_exa(urls: string[], mode?: "fast" | "deep", limit?: integer | null)',
+        )
+        self.assertEqual(validate_tool_arguments(schema, {"urls": ["https://a.com"], "limit": None}), [])
+        self.assertTrue(validate_tool_arguments(schema, {"urls": [123]}))
+        self.assertTrue(validate_tool_arguments(schema, {"urls": ["a"], "mode": "bad"}))
 
     def test_cache_recovery_after_failure(self) -> None:
         with tempfile.TemporaryDirectory() as td:
