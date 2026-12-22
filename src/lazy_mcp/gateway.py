@@ -899,7 +899,7 @@ class LazyGateway:
         for name, cfg in self.servers.items():
             srv_cache = cached_srvs.get(name, {})
             tools = srv_cache.get("tools", [])
-            desc = cfg["description"] or srv_cache.get("description") or "MCP server"
+            desc = cfg["description"] or srv_cache.get("description") or trim_text(srv_cache.get("instructions") or "", 100) or "MCP server"
             if tools:
                 samples = ", ".join(t["name"] for t in tools[:6])
                 lines.append(f"- {name} ({len(tools)} tools): {desc} [e.g. {samples}]")
@@ -1112,6 +1112,20 @@ class LazyGateway:
             cached_srv = self.index_data.get("servers", {}).get(server, {})
             cached_tools = cached_srv.get("tools") or []
             schema = self._lookup_tool_schema(server, tool)
+            if cached_tools and schema is None:
+                with self.index_lock:
+                    self.index_data = build_index(
+                        self.config_path,
+                        self.cache_path,
+                        only_servers={server},
+                        existing=self.index_data,
+                        roots=self.workspace_roots,
+                    )
+                    if self.cache_path.exists():
+                        self.cache_mtime = self.cache_path.stat().st_mtime
+                cached_srv = self.index_data.get("servers", {}).get(server, {})
+                cached_tools = cached_srv.get("tools") or []
+                schema = self._lookup_tool_schema(server, tool)
             if cached_tools and schema is None:
                 return self._error_with_hint(server, tool, f"Unknown tool '{server}:{tool}'")
             if schema is not None:
