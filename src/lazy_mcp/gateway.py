@@ -35,51 +35,49 @@ STOPWORDS = frozenset({
 })
 
 SYNONYMS: dict[str, tuple[str, ...]] = {
-    "fetch": ("web_fetch_exa", "exa", "navigate", "browser", "webpage", "url", "snapshot"),
-    "open": ("navigate", "browser", "url", "page"),
-    "visit": ("navigate", "browser", "url", "page"),
-    "browse": ("browser", "navigate", "playwright", "page", "snapshot"),
-    "webpage": ("browser", "navigate", "playwright", "snapshot", "dom"),
-    "website": ("browser", "navigate", "playwright", "snapshot"),
-    "web": ("search", "exa", "browser", "navigate", "fetch"),
-    "url": ("navigate", "browser", "page", "web_fetch_exa"),
-    "dom": ("snapshot", "browser", "playwright", "evaluate"),
-    "html": ("snapshot", "evaluate", "browser", "playwright"),
-    "scrape": ("browser", "navigate", "snapshot", "evaluate"),
-    "screenshot": ("screenshot", "browser", "playwright"),
-    "render": ("browser", "navigate", "screenshot", "snapshot"),
-    "click": ("click", "browser", "playwright"),
-    "google": ("search", "web", "exa", "web_search_exa"),
-    "search": ("exa", "web_search_exa", "web", "explore"),
-    "news": ("exa", "web_search_exa", "search", "web"),
-    "online": ("search", "web", "exa", "browser"),
-    "internet": ("search", "web", "exa", "browser"),
-    "callers": ("explore", "codegraph", "xref", "procedure", "call"),
-    "dependency": ("codegraph", "explore", "blast", "radius", "graph"),
-    "dependencies": ("codegraph", "explore", "blast", "radius", "graph"),
-    "architecture": ("codegraph", "explore", "graph"),
-    "blast": ("codegraph", "explore", "radius"),
-    "symbol": ("codegraph", "explore"),
-    "codebase": ("codegraph", "explore"),
-    "memory": ("projectmem", "issue", "decision", "note"),
-    "remember": ("projectmem", "note", "decision", "issue"),
-    "bug": ("issue", "projectmem", "attempt", "fix"),
-    "gotcha": ("note", "projectmem"),
-    "ghidra": ("rea", "native", "binary", "decompile"),
-    "binary": ("rea", "native", "instruction", "function"),
-    "elf": ("rea", "native", "binary"),
-    "apk": ("rea", "android", "dex"),
-    "decompile": ("rea", "native", "function"),
-    "disassemble": ("rea", "native", "instruction"),
-    "github": ("web_fetch_exa", "web_search_exa", "exa", "url"),
-    "repo": ("web_fetch_exa", "web_search_exa", "exa", "github"),
-    "repository": ("web_fetch_exa", "web_search_exa", "exa", "github"),
-    "readme": ("web_fetch_exa", "exa", "url", "github"),
-    "docs": ("web_fetch_exa", "web_search_exa", "exa", "search"),
-    "documentation": ("web_fetch_exa", "web_search_exa", "exa", "search"),
-    "video": ("video-studio", "render", "story", "preview"),
-    "animation": ("video-studio", "render", "blender", "story"),
-    "blender": ("video-studio", "render", "3d"),
+    "fetch": ("read", "get", "url", "page", "http", "webpage"),
+    "open": ("navigate", "url", "page", "visit"),
+    "visit": ("navigate", "url", "page", "open"),
+    "browse": ("browser", "navigate", "page", "snapshot"),
+    "webpage": ("browser", "navigate", "page", "snapshot", "dom"),
+    "website": ("browser", "navigate", "page", "snapshot", "url"),
+    "web": ("search", "browser", "navigate", "fetch", "url"),
+    "url": ("navigate", "fetch", "page", "read", "http"),
+    "dom": ("snapshot", "browser", "evaluate", "html"),
+    "html": ("snapshot", "evaluate", "dom", "page"),
+    "scrape": ("fetch", "navigate", "snapshot", "evaluate", "page"),
+    "screenshot": ("screenshot", "capture", "image", "browser"),
+    "render": ("render", "preview", "output", "build"),
+    "click": ("click", "select", "press", "interact"),
+    "google": ("search", "web", "query", "find"),
+    "search": ("find", "query", "lookup", "explore"),
+    "news": ("search", "web", "articles", "latest"),
+    "online": ("search", "web", "fetch", "url"),
+    "internet": ("search", "web", "fetch", "url"),
+    "callers": ("explore", "xref", "procedure", "call", "graph"),
+    "dependency": ("explore", "dependencies", "blast", "radius", "graph"),
+    "dependencies": ("explore", "dependency", "blast", "radius", "graph"),
+    "architecture": ("explore", "graph", "structure", "overview"),
+    "blast": ("radius", "impact", "dependency", "graph"),
+    "symbol": ("explore", "definition", "reference", "search"),
+    "codebase": ("explore", "repository", "graph", "structure"),
+    "memory": ("note", "decision", "issue", "remember"),
+    "remember": ("memory", "note", "decision", "issue"),
+    "bug": ("issue", "error", "attempt", "fix"),
+    "gotcha": ("note", "warning", "pitfall", "memory"),
+    "binary": ("native", "instruction", "function", "decompile"),
+    "elf": ("native", "binary", "disassemble"),
+    "apk": ("android", "dex", "decompile"),
+    "decompile": ("native", "function", "source", "disassemble"),
+    "disassemble": ("native", "instruction", "assembly"),
+    "github": ("repo", "repository", "readme", "url", "fetch"),
+    "repo": ("repository", "readme", "source", "url", "fetch"),
+    "repository": ("repo", "readme", "source", "url", "fetch"),
+    "readme": ("docs", "documentation", "repo", "fetch", "url"),
+    "docs": ("documentation", "guide", "reference", "search", "fetch"),
+    "documentation": ("docs", "guide", "reference", "search", "fetch"),
+    "video": ("render", "animation", "media", "preview"),
+    "animation": ("video", "render", "motion", "scene"),
 }
 
 
@@ -883,10 +881,20 @@ class LazyGateway:
             parts.append(f"{name} ({cfg['description']})" if cfg["description"] else name)
         return "; ".join(parts)
 
+    def _sample_server_tool(self) -> tuple[str, str]:
+        cached_srvs = self.index_data.get("servers", {})
+        for name in self.servers:
+            tools = cached_srvs.get(name, {}).get("tools") or []
+            if tools and tools[0].get("name"):
+                return name, str(tools[0]["name"])
+        return "<serverName>", "<toolName>"
+
     def _build_initialize_instructions(self) -> str:
         cached_srvs = self.index_data.get("servers", {})
+        sample_srv, sample_tool = self._sample_server_tool()
         lines = [
-            "On-demand MCP gateway (lazy-mcp). Before falling back to shell workarounds or claiming a capability is missing, check if one of these deferred MCP servers fits the task:",
+            "On-demand MCP gateway (lazy-mcp).",
+            "Before falling back to shell workarounds or claiming a capability is missing, check whether one of these wired MCP servers fits the task:",
         ]
         for name, cfg in self.servers.items():
             srv_cache = cached_srvs.get(name, {})
@@ -897,7 +905,12 @@ class LazyGateway:
                 lines.append(f"- {name} ({len(tools)} tools): {desc} [e.g. {samples}]")
             else:
                 lines.append(f"- {name}: {desc}")
-        lines.append("Workflow: call mcp_find(query='...') first to get typed tool signatures and inputSchemas, then call mcp_call(server='<name>', tool='<toolName>', arguments={...}) or mcp_call(tool='<serverName>:<toolName>', arguments={...}).")
+        lines.extend([
+            "Workflow:",
+            "1. Call mcp_find(query='<keywords>') to discover matching tools, typed signatures, and inputSchemas (use query='*' for the full catalog).",
+            f"2. Call mcp_call(tool='{sample_srv}:{sample_tool}', arguments={{...}}) or mcp_call(server='{sample_srv}', tool='{sample_tool}', arguments={{...}}) with arguments matching the schema.",
+            "3. Never use the literal word 'server' as the server name.",
+        ])
         text = "\n".join(lines)
         return text if len(text) <= 3600 else trim_text(text, 3600)
 
@@ -922,6 +935,7 @@ class LazyGateway:
     def tool_definitions(self) -> list[dict[str, Any]]:
         hint = self._server_summary_hint() or "none configured"
         server_names = ", ".join(self.servers.keys()) or "none"
+        sample_srv, sample_tool = self._sample_server_tool()
         return [
             {
                 "name": "mcp_find",
@@ -960,7 +974,7 @@ class LazyGateway:
                         },
                         "tool": {
                             "type": "string",
-                            "description": "Exact tool name from mcp_find (e.g. 'web_fetch_exa') or '<serverName>:<toolName>' (e.g. 'exa:web_fetch_exa')",
+                            "description": f"Exact tool name from mcp_find (e.g. '{sample_tool}') or '<serverName>:<toolName>' (e.g. '{sample_srv}:{sample_tool}')",
                         },
                         "arguments": {
                             "type": "object",
